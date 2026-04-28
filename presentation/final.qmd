@@ -1,0 +1,768 @@
+---
+title: "Final Capstone Presentation"
+subtitle: "Structural vs Musical Drivers of Spotify Popularity"
+author: "Abigail White"
+format:
+  revealjs:
+    theme: simple
+    mainfont: "Inter"
+    slide-number: true
+    transition: fade
+    scrollable: true
+    center: false
+    slide-level: 2
+    auto-stretch: false
+    width: 1400
+    height: 900
+execute:
+  echo: false
+  warning: false
+  message: false
+  cache: false
+---
+
+```{r}
+# =========================
+# Setup (hidden)
+# =========================
+library(tidyverse)
+library(caret)
+library(glmnet)
+library(ranger)
+library(pROC)
+library(AER)
+library(forcats)
+library(knitr)
+library(kableExtra)
+library(corrplot)
+library(scales)
+
+set.seed(4915)
+
+rmse_vec <- function(actual, pred) {
+  sqrt(mean((actual - pred)^2))
+}
+
+mae_vec <- function(actual, pred) {
+  mean(abs(actual - pred))
+}
+
+r2_vec <- function(actual, pred) {
+  1 - sum((actual - pred)^2) / sum((actual - mean(actual))^2)
+}
+
+classification_metrics <- function(actual, prob, threshold = 0.5) {
+  pred_class <- ifelse(prob >= threshold, 1, 0)
+  tibble(
+    AUC = as.numeric(auc(roc(actual, prob, quiet = TRUE))),
+    Accuracy = mean(pred_class == actual),
+    Sensitivity = ifelse(sum(actual == 1) == 0, NA_real_, mean(pred_class[actual == 1] == 1)),
+    Specificity = ifelse(sum(actual == 0) == 0, NA_real_, mean(pred_class[actual == 0] == 0))
+  )
+}
+
+extract_positive_prob <- function(pred_obj) {
+  preds <- pred_obj$predictions
+  if (is.matrix(preds) || is.data.frame(preds)) {
+    if (!is.null(colnames(preds))) {
+      if ("1" %in% colnames(preds)) return(as.numeric(preds[, "1"]))
+      return(as.numeric(preds[, ncol(preds)]))
+    }
+    return(as.numeric(preds[, ncol(preds)]))
+  }
+  as.numeric(preds)
+}
+
+DATA_PATH <- "data/spotify_tracks_dataset.csv"
+
+
+df <- read_csv(DATA_PATH, show_col_types = FALSE) %>%
+  mutate(
+    popularity = as.numeric(popularity),
+    explicit = factor(explicit),
+    track_genre = factor(track_genre)
+  ) %>%
+  drop_na(popularity)
+
+audio_vars <- c(
+  "duration_ms", "danceability", "energy", "key", "loudness", "mode",
+  "speechiness", "acousticness", "instrumentalness", "liveness",
+  "valence", "tempo", "time_signature"
+)
+
+meta_vars <- c("explicit", "track_genre")
+exposure_vars <- c("artist_avg_popularity", "artist_track_count")
+
+audio_vars <- audio_vars[audio_vars %in% names(df)]
+
+
+train_index <- createDataPartition(df$popularity, p = 0.80, list = FALSE)
+train_raw <- df[train_index, ]
+test_raw  <- df[-train_index, ]
+
+global_train_popularity <- mean(train_raw$popularity, na.rm = TRUE)
+
+artist_train_summary <- train_raw %>%
+  group_by(artists) %>%
+  summarise(
+    total = sum(popularity),
+    count = n(),
+    .groups = "drop"
+  )
+
+train_raw <- train_raw %>%
+  left_join(artist_train_summary, by = "artists") %>%
+  mutate(
+    artist_avg_popularity = ifelse(
+      count > 1,
+      (total - popularity) / (count - 1),
+      global_train_popularity
+    ),
+    artist_track_count = pmax(count - 1, 0)
+  ) %>%
+  select(-total, -count)
+
+test_raw <- test_raw %>%
+  left_join(artist_train_summary, by = "artists") %>%
+  mutate(
+    artist_avg_popularity = ifelse(is.na(total), global_train_popularity, total / count),
+    artist_track_count = ifelse(is.na(count), 0, count)
+  ) %>%
+  select(-total, -count)
+
+train_model <- train_raw %>%
+  select(popularity, all_of(audio_vars), explicit, track_genre,
+         artist_avg_popularity, artist_track_count)
+
+test_model <- test_raw %>%
+  mutate(
+    explicit = factor(explicit, levels = levels(train_model$explicit)),
+    track_genre = factor(track_genre, levels = levels(train_model$track_genre))
+  ) %>%
+  drop_na()
+
+combined_vars <- c(audio_vars, exposure_vars, meta_vars)
+
+reg_formula_audio <- as.formula(
+  paste("popularity ~", paste(audio_vars, collapse = " + "))
+)
+
+reg_formula_exposure <- as.formula(
+  paste("popularity ~", paste(c(exposure_vars, meta_vars), collapse = " + "))
+)
+
+reg_formula_combined <- as.formula(
+  paste("popularity ~", paste(combined_vars, collapse = " + "))
+)
+
+test_model_common <- test_model %>% drop_na()
+
+lm_audio <- lm(reg_formula_audio, data = train_model)
+lm_exposure <- lm(reg_formula_exposure, data = train_model)
+lm_combined <- lm(reg_formula_combined, data = train_model)
+
+pred_lm_audio <- predict(lm_audio, newdata = test_model_common)
+pred_lm_exposure <- predict(lm_exposure, newdata = test_model_common)
+pred_lm_combined <- predict(lm_combined, newdata = test_model_common)
+
+lm_results <- tibble(
+  Model = c("Audio", "Exposure", "Combined"),
+  RMSE = c(
+    rmse_vec(test_model_common$popularity, pred_lm_audio),
+    rmse_vec(test_model_common$popularity, pred_lm_exposure),
+    rmse_vec(test_model_common$popularity, pred_lm_combined)
+  ),
+  MAE = c(
+    mae_vec(test_model_common$popularity, pred_lm_audio),
+    mae_vec(test_model_common$popularity, pred_lm_exposure),
+    mae_vec(test_model_common$popularity, pred_lm_combined)
+  ),
+  R2 = c(
+    r2_vec(test_model_common$popularity, pred_lm_audio),
+    r2_vec(test_model_common$popularity, pred_lm_exposure),
+    r2_vec(test_model_common$popularity, pred_lm_combined)
+  )
+)
+
+rf_reg <- ranger(
+  reg_formula_combined,
+  data = train_model,
+  num.trees = 300,
+  importance = "impurity",
+  seed = 4915
+)
+
+rf_reg_pred <- predict(rf_reg, data = test_model_common)$predictions
+
+rf_reg_results <- tibble(
+  Model = "Random Forest",
+  RMSE = rmse_vec(test_model_common$popularity, rf_reg_pred),
+  MAE = mae_vec(test_model_common$popularity, rf_reg_pred),
+  R2 = r2_vec(test_model_common$popularity, rf_reg_pred)
+)
+
+top_imp <- sort(rf_reg$variable.importance, decreasing = TRUE)[1:10]
+
+reg_table_all <- bind_rows(lm_results, rf_reg_results)
+
+
+coef_combined <- summary(lm_combined)$coefficients %>%
+  as.data.frame() %>%
+  rownames_to_column("Term") %>%
+  as_tibble()
+
+coef_focus <- coef_combined %>%
+  filter(
+    Term %in% c("artist_avg_popularity", "artist_track_count") |
+    !str_detect(Term, "track_genre")
+  ) %>%
+  arrange(desc(abs(Estimate))) %>%
+  slice_head(n = 10) %>%
+  select(Term, Estimate, `Pr(>|t|)`)
+
+
+p90_train <- quantile(train_model$popularity, 0.90, na.rm = TRUE)
+
+train_model <- train_model %>%
+  mutate(hit_90 = ifelse(popularity >= p90_train, 1, 0))
+
+test_model_common <- test_model_common %>%
+  mutate(hit_90 = ifelse(popularity >= p90_train, 1, 0))
+
+clf_formula_audio <- as.formula(
+  paste("hit_90 ~", paste(audio_vars, collapse = " + "))
+)
+
+clf_formula_exposure <- as.formula(
+  paste("hit_90 ~", paste(c(exposure_vars, meta_vars), collapse = " + "))
+)
+
+clf_formula_combined <- as.formula(
+  paste("hit_90 ~", paste(c(audio_vars, exposure_vars, meta_vars), collapse = " + "))
+)
+
+logit_audio <- glm(clf_formula_audio, data = train_model, family = binomial())
+logit_exposure <- glm(clf_formula_exposure, data = train_model, family = binomial())
+logit_combined <- glm(clf_formula_combined, data = train_model, family = binomial())
+
+prob_audio <- predict(logit_audio, newdata = test_model_common, type = "response")
+prob_exposure <- predict(logit_exposure, newdata = test_model_common, type = "response")
+prob_combined <- predict(logit_combined, newdata = test_model_common, type = "response")
+
+clf_results <- bind_rows(
+  classification_metrics(test_model_common$hit_90, prob_audio) %>% mutate(Model = "Audio"),
+  classification_metrics(test_model_common$hit_90, prob_exposure) %>% mutate(Model = "Exposure"),
+  classification_metrics(test_model_common$hit_90, prob_combined) %>% mutate(Model = "Combined")
+)
+
+rf_clf <- ranger(
+  clf_formula_combined,
+  data = train_model,
+  probability = TRUE,
+  num.trees = 300,
+  seed = 4915
+)
+
+rf_clf_prob <- extract_positive_prob(
+  predict(rf_clf, data = test_model_common)
+)
+
+clf_rf <- classification_metrics(test_model_common$hit_90, rf_clf_prob) %>%
+  mutate(Model = "Random Forest")
+
+clf_results_all <- bind_rows(clf_results, clf_rf) %>%
+  select(Model, AUC, Accuracy, Sensitivity, Specificity)
+```
+
+# The Question
+
+Is Spotify popularity driven by:
+
+- What a song sounds like?
+- Or how visible it is on the platform?
+
+**Hypothesis:** Exposure matters more than audio features
+
+
+# Why this problem matters
+
+Music streaming platforms shape how songs are discovered.
+
+- Most listening happens through recommendations and playlists  
+- A small number of songs receive a disproportionate share of attention  
+- Platform algorithms influence what becomes popular  
+
+Spotify’s popularity metric is based on recent streams and engagement, making it partly a reflection of platform dynamics.
+
+This raises an important question:
+
+**Is popularity reflecting musical quality, or platform dynamics?**
+
+
+# Outline
+
+1. Motivation and research question
+2. Data and feature design
+3. Modeling strategy
+4. Regression results
+5. Hit classification results
+6. Interpretation and implications
+7. Limitations and next steps
+
+
+# Motivation
+
+Spotify popularity reflects visibility, discovery, and platform exposure.
+
+Most listening now happens through recommendation systems.
+
+This creates a feedback loop:
+popular songs become more visible.
+
+This raises a key question:
+
+**Is popularity driven by sound, or by exposure?**
+
+
+# Ethical considerations
+
+If exposure drives popularity:
+
+- Algorithms may amplify already popular artists  
+- Smaller artists may be disadvantaged  
+- Visibility may not reflect true quality  
+
+**Platform design shapes success**
+
+
+# Research questions and hypothesis
+
+This project addresses four questions:
+
+- How much variation in popularity can audio features explain?
+- Do artist-level exposure proxies add meaningful predictive signal?
+- Does model complexity improve out-of-sample prediction?
+- Do the same patterns hold for hit classification?
+
+My hypothesis was that **exposure variables would explain substantially more than audio features alone**, and that this pattern would remain stable across both regression and classification tasks.
+
+**Core expectation:** Exposure variables will dominate predictive performance
+
+
+# Dataset overview
+
+- Approximately 114,000 Spotify tracks
+- Outcome: popularity score from 0 to 100
+- Predictors: audio features, genre, explicit status, and artist identifiers
+- Final presentation uses the full completed workflow rather than an interim subset
+
+
+# Popularity distribution {.scrollable}
+
+```{r, fig.width=6, fig.height=4}
+ggplot(df, aes(x = popularity)) +
+  geom_histogram(bins = 50) +
+  labs(
+    title = "Distribution of Spotify Popularity",
+    x = "Popularity",
+    y = "Count"
+  )
+```
+
+Popularity is highly skewed toward lower values  
+
+- Attention is unevenly distributed  
+- Outcome is bounded and skewed  
+
+**Motivates Tobit modeling and hit classification**
+
+
+# Feature groups
+
+Two main predictor groups:
+
+**Audio features**
+
+- Danceability, energy, tempo, etc.
+
+**Exposure features**
+
+- Artist average popularity  
+- Artist track count  
+
+**This distinction drives the entire analysis.**
+
+
+# Leakage prevention
+
+I split the data into training and test sets.
+
+Exposure variables were built using the training set only.
+
+This prevents information leakage and ensures valid out-of-sample evaluation.
+
+**This was a key improvement from the interim analysis.**
+
+
+# Modeling strategy {.scrollable}
+
+Two tasks:
+
+**Regression (predict popularity)**
+
+- Linear, Ridge, LASSO, Random Forest, Tobit
+
+**Classification (predict hits)**
+
+- Logistic (audio, exposure, combined)
+- Weighted logistic
+- Random forest
+
+Hits defined using 90th percentile.
+
+Linear models = baseline  
+Random forest = nonlinear relationships
+
+
+# Baseline regression comparison
+
+To quantify the relative importance of audio and exposure variables, I first compare simple baseline models.
+
+```{r}
+kable(
+  lm_results %>%
+    mutate(
+      RMSE = round(RMSE, 2),
+      MAE = round(MAE, 2),
+      R2 = round(R2, 3)
+    )
+)
+```
+
+This is the main comparison that anchors the project.
+
+**Focus on the R² values:**
+
+- Audio ≈ 0.02  
+- Exposure ≈ 0.58 
+
+**This represents a substantial difference in explanatory power.**
+
+
+# The Key Finding
+
+Audio features explain only **2%** of popularity.
+
+Exposure variables explain **58%**.
+
+This is an order-of-magnitude difference.
+
+**Popularity is driven far more by visibility than by sound.**
+
+
+# Interpreting the baseline results
+
+Audio features explain very little variation.
+
+Exposure variables explain most of the predictive power.
+
+Adding audio features to exposure provides only small gains.
+
+**Exposure drives the results.**
+
+
+# Combined model coefficients {.scrollable}
+
+Exposure variables are among the strongest predictors.
+
+```{r}
+kable(
+  coef_focus %>%
+    slice_head(n = 6) %>%
+    mutate(
+      Estimate = round(Estimate, 3),
+      `Pr(>|t|)` = signif(`Pr(>|t|)`, 3)
+    )
+) %>%
+  kable_styling(font_size = 12)
+```
+
+The strongest term is `artist_avg_popularity`, while audio-feature coefficients are much smaller by comparison.
+
+**Exposure variables show strong positive associations with popularity, but coefficient magnitudes are not directly comparable due to differences in variable scaling.**
+
+
+# Full regression comparison
+
+```{r}
+reg_table_all %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  kable()
+```
+
+Random forest improves accuracy  
+
+**But the conclusion does not change: exposure dominates**
+
+
+# Regression takeaway
+
+Across all continuous models, the same ordering remains stable:
+
+- audio-only is weak
+- exposure-only is strong
+- combined models add only modest improvement beyond exposure
+- random forest performs best overall
+
+**The primary improvement in this project came from feature engineering, not model complexity.**
+
+
+# Variable importance
+
+```{r}
+imp_df <- data.frame(
+  Feature = names(top_imp),
+  Importance = as.numeric(top_imp)
+) %>%
+  mutate(
+    Category = ifelse(Feature %in% exposure_vars, "Exposure", "Audio"),
+    Feature = fct_reorder(Feature, Importance)
+  )
+
+ggplot(imp_df, aes(x = Importance, y = Feature, fill = Category)) +
+  geom_col() +
+  scale_fill_manual(values = c("Exposure" = "#2c7fb8", "Audio" = "#bdbdbd")) +
+  theme_minimal() +
+  labs(title = "What Actually Drives Popularity?", y = NULL) +
+  theme(legend.position = "bottom")
+```
+
+This gives the clearest visual summary of the regression results.
+
+**This visually confirms that exposure dominates all other predictors.**
+
+
+# Tobit model
+
+Because popularity is bounded between 0 and 100, I also fit a Tobit model.
+
+Results are consistent with all other models:
+
+- Exposure variables remain dominant  
+- Audio features remain weak  
+- The overall conclusion does not change  
+
+
+# Transition to hit classification
+
+Regression answers what predicts continuous popularity.
+
+Classification asks a more applied question:
+
+**Can we identify which songs become hits?**
+
+This matters because the upper tail of popularity is where commercial attention is concentrated.
+
+**This shifts from prediction to decision-making.**
+
+
+# Why classification matters
+
+Regression predicts exact popularity  
+
+Classification answers a more practical question:
+
+**Which songs become hits?**
+
+- Industry focus is on top-performing songs  
+- Small differences in the upper tail matter most  
+- Decision-making often depends on identifying hits  
+
+**This reframes the problem from prediction to decision-making**
+
+
+# Defining a hit
+
+Hits are defined using the **90th percentile** of popularity
+
+- Top 10% of songs are labeled as hits  
+- Remaining 90% are non-hits  
+
+Why this matters:
+
+- Captures the upper tail of success  
+- Aligns with how attention is distributed  
+- Creates class imbalance  
+
+**This makes classification more realistic but more challenging**
+
+
+# Class imbalance
+
+Only ~10% of songs are hits  
+
+This creates an imbalanced dataset:
+
+- Majority class: non-hits  
+- Minority class: hits  
+
+Implications:
+
+- Accuracy can be misleading  
+- Models may predict all songs as non-hits  
+- Evaluation must focus on metrics like AUC and sensitivity  
+
+**This is why AUC is the key metric**
+
+
+# Classification model intuition
+
+Three model types:
+
+- **Audio-only:** uses musical features  
+- **Exposure-only:** uses artist visibility  
+- **Combined:** uses both  
+
+Goal:
+
+**See which type best identifies hits**
+
+Hypothesis:
+
+Exposure-based models will perform better
+
+
+# Classification comparison {.scrollable}
+
+Accuracy is not reliable due to class imbalance  
+
+**AUC is the primary evaluation metric**
+
+```{r}
+kable(
+  clf_results_all %>%
+    mutate(
+      AUC = round(AUC, 3),
+      Accuracy = round(Accuracy, 3),
+      Sensitivity = round(Sensitivity, 3),
+      Specificity = round(Specificity, 3)
+    )
+) %>%
+  kable_styling(font_size = 24, full_width = FALSE)
+
+roc_audio <- roc(test_model_common$hit_90, prob_audio, quiet = TRUE)
+roc_exposure <- roc(test_model_common$hit_90, prob_exposure, quiet = TRUE)
+roc_combined <- roc(test_model_common$hit_90, prob_combined, quiet = TRUE)
+roc_rf <- roc(test_model_common$hit_90, rf_clf_prob, quiet = TRUE)
+```
+
+Exposure-based models show much higher AUC.
+
+Audio-only models perform poorly.
+
+Combined models improve slightly over exposure alone.
+
+Random forest achieves strong ranking performance (AUC), but accuracy is low due to class imbalance and default classification thresholds.
+
+**The same pattern holds: exposure dominates.**
+
+
+# ROC comparison 
+
+```{r}
+plot(roc_audio, col = "gray40", lwd = 2, main = "ROC Curves: Hit Classification")
+plot(roc_exposure, add = TRUE, col = "steelblue", lwd = 2)
+plot(roc_combined, add = TRUE, col = "darkgreen", lwd = 2)
+plot(roc_rf, add = TRUE, col = "firebrick", lwd = 2)
+legend(
+  "bottomright",
+  legend = c("Audio", "Exposure", "Combined", "Random Forest"),
+  col = c("gray40", "steelblue", "darkgreen", "firebrick"),
+  lwd = 2,
+  bty = "n"
+)
+```
+
+Exposure-based models show much stronger discrimination  
+
+Audio-only model is close to random  
+
+**Exposure clearly improves classification performance**
+
+
+# Classification takeaway
+
+Exposure-based models consistently outperform audio-only models.
+
+This confirms the same pattern seen in regression.
+
+**Exposure drives both prediction and classification.**
+
+
+# Preferential attachment and platform logic 
+
+The results align with the idea of cumulative advantage.
+
+In a platform setting, early visibility can create more future visibility. Recommendation systems, rankings, and listener familiarity may reinforce songs and artists who already have a head start.
+
+This aligns with prior research on cumulative advantage and "rich-get-richer" dynamics in cultural markets.
+
+That helps explain why exposure proxies are so predictive in this dataset.
+
+**This provides a theoretical explanation for why exposure variables dominate predictive performance.**
+
+
+# Interpretation and implications
+
+This capstone does **not** say that musical characteristics are irrelevant.
+
+It says that, within this dataset, measurable audio features are much less predictive than structural exposure.
+
+For artists and managers, that suggests that visibility and discovery channels are major parts of success.
+
+For platforms, it suggests that algorithm design may reinforce existing inequalities in attention.
+
+From an ethical perspective, this raises questions about fairness, access, and whether popularity reflects merit or exposure.
+
+**Success on streaming platforms depends heavily on visibility, not just musical characteristics.**
+
+
+# Limitations
+
+This is an observational dataset.
+
+Key variables are missing:
+
+- playlist placement  
+- marketing  
+- external exposure  
+
+Results are predictive, not causal.
+
+Reverse causality may also be present.
+
+
+# Final conclusion
+
+Spotify popularity is driven more by structural visibility than by musical characteristics.
+
+Exposure variables dominate prediction across all models.
+
+**Success on streaming platforms is shaped by platform dynamics as much as by the music itself.**
+
+
+# References
+
+Celma, O. (2010). *Music recommendation and discovery: The long tail, long fail, and long play in the digital music space*. Springer.
+
+Jannach, D., Zanker, M., Felfernig, A., & Friedrich, G. (2010). *Recommender systems: An introduction*. Cambridge University Press.
+
+Schedl, M., Zamani, H., Chen, C. W., Deldjoo, Y., & Elahi, M. (2018). Current challenges and visions in music recommender systems research. *International Journal of Multimedia Information Retrieval*, 7(2), 95–116.
+
+Salganik, M. J., Dodds, P. S., & Watts, D. J. (2006). Experimental study of inequality and unpredictability in an artificial cultural market. *Science*, 311(5762), 854–856.
+
+
+# Thank you
+
+Questions?
+

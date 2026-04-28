@@ -1,0 +1,334 @@
+\documentclass[12pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{setspace}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{natbib}
+\usepackage[hidelinks]{hyperref}
+
+\doublespacing
+
+\title{Structural Versus Musical Drivers of Spotify Popularity}
+\author{Abigail White}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This study examines whether Spotify track popularity is better predicted by musical audio features or by exposure-related variables. Using a dataset of over 114,000 tracks, I compare regression and classification models across three predictor sets: audio features only, exposure variables only, and a combined specification. Results show that audio features alone explain negligible variation in popularity and perform poorly in identifying hit songs. In contrast, exposure-related variables, including artist-level visibility measures, substantially improve predictive performance across all models. Random forest models achieve the strongest results, indicating the importance of nonlinear relationships. These findings suggest that Spotify popularity is more strongly associated with structural visibility and cumulative advantage than with intrinsic musical characteristics.
+\end{abstract}
+
+\noindent\textbf{Keywords:} exposure effects, machine learning, popularity prediction, recommender systems, Spotify
+
+\section{Introduction}
+
+Streaming platforms have transformed the music industry by changing how songs are consumed and how they become visible. On platforms such as Spotify, popularity is not merely an outcome that reflects audience taste after the fact. Instead, it often becomes an input into future discovery through rankings, recommendation systems, playlist placement, and algorithmic exposure. Popularity therefore acts both as a measure of success and a mechanism that reinforces it.
+
+Because Spotify provides a rich set of track-level audio descriptors, it is tempting to assume that songs become popular mainly because of their musical properties. Variables such as danceability, energy, loudness, tempo, valence, and acousticness offer a quantitative way to describe how a song sounds. These features are commonly used in music information retrieval and recommendation research because they provide a standardized representation of musical style and structure. At the same time, a competing explanation is that popularity is driven less by what a song sounds like and more by how visible it is within a platform ecosystem.
+
+\citet{celma2010music} and \citet{jannach2010recsys} show that recommender systems often amplify existing patterns. In cultural markets, visibility can generate self-reinforcing inequality, where small early advantages grow into large differences in attention over time \citep{salganik2006experimental,rosen1981superstars}. This logic is closely connected to the long tail phenomenon, where digital platforms make enormous catalogs available, but attention remains concentrated among a relatively small number of highly visible items \citep{anderson2006long}. More recent scholarship in music recommendation has also emphasized that recommendation quality, popularity bias, and exposure inequality are central challenges in platform-based music discovery \citep{schedl2018current}.
+
+This study addresses a central question in platform-based music discovery: whether Spotify popularity is better predicted by musical characteristics or by structural exposure. To answer this, I compare models built from three predictor sets: audio variables alone, exposure-related variables alone, and a combined set including both. I also examine both continuous popularity prediction and binary hit-song classification. This structure makes it possible to evaluate not only which variables perform best, but also whether the conclusions are consistent across different modeling goals.
+
+The central hypothesis is that exposure-related variables will dominate predictive performance. If this is true, then Spotify popularity should be understood less as a direct signal of musical appeal and more as an outcome shaped by visibility, recommendation, and cumulative advantage. That conclusion would have broader implications for how success is interpreted on streaming platforms and for how recommendation systems may reproduce inequality in attention.
+
+This study contributes to the literature by directly comparing audio-based and exposure-based predictors within a unified modeling framework across both regression and classification tasks. By implementing strict train-test separation prior to feature engineering, it also provides a more reliable evaluation of exposure effects than approaches that risk information leakage. The results offer clear empirical evidence that structural visibility dominates musical characteristics in predicting platform success. The remainder of this paper is organized as follows. Section 2 describes the dataset and variable construction, Section 3 outlines the research questions, Section 4 details the modeling approach, Section 5 presents the results, and Sections 6 and 7 provide discussion and conclusions.
+
+\section{Data Description}
+
+The dataset contains approximately 114,000 Spotify tracks, obtained from a publicly available dataset on Kaggle. Each observation represents a single song. The outcome variable is Spotify popularity, measured on a bounded scale from 0 to 100. In addition to popularity, the dataset includes a set of track-level audio features, metadata fields, and artist identifiers. These audio features provide a quantitative profile of a song's intensity, technical structure, and mood. A comprehensive breakdown of the variables, their technical specifications, and their categorical types is provided in Table \ref{tab:variables} within Appendix B.
+
+A key feature of the outcome is that popularity is bounded and highly unevenly distributed. Figure \ref{fig:popdist} shows a strong concentration of observations near the lower end of the scale, with relatively few tracks achieving very high popularity. This pattern suggests that most songs receive limited attention while only a small fraction become highly visible. The shape of the distribution is substantively important because it reflects the unequal allocation of attention that is typical of digital cultural markets.
+
+Figure \ref{fig:popdist} shows the distribution of Spotify popularity, which is heavily concentrated at lower values.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/popularity_hist.png}
+\caption{Distribution of Spotify track popularity. The distribution is strongly concentrated at lower popularity values, with a comparatively small number of highly popular tracks.}
+\label{fig:popdist}
+\end{figure}
+
+To evaluate the role of structural exposure, I constructed artist-level variables intended to capture visibility within the dataset. These include artist average popularity and artist track count. Artist average popularity serves as a proxy for overall artist visibility or baseline recognition, while artist track count captures catalog size and the extent of artist presence in the dataset. Importantly, these variables were constructed using only the training data and excluding the focal track to prevent circularity. This prevents the test set from leaking information into feature engineering and reduces circularity in the artist-level summary measures. Because the dataset does not include reliable release timing information, these exposure measures should be interpreted as proxies for general artist visibility within the sample rather than strictly prior exposure in a temporal sense. In other words, artist average popularity reflects an artist’s overall presence in the dataset rather than a strictly pre-existing level of popularity at the time of each track’s release.
+
+Because earlier feedback raised concern about possible information leakage, this part of the design is especially important. Rather than computing artist-level popularity summaries on the full dataset before splitting, the analysis uses an 80/20 train-test split first and then creates exposure variables from the training data only. This allows model evaluation to better reflect true out-of-sample prediction.
+
+\section{Research Questions}
+
+This report is organized around two related research questions:
+
+\begin{enumerate}
+\item To what extent can Spotify popularity be predicted from musical audio features alone, compared with exposure-related variables?
+\item Are the same patterns observed when the task changes from predicting continuous popularity to classifying whether a song is a high-popularity hit?
+\end{enumerate}
+
+These questions are designed to separate explanatory emphasis from predictive framing. The goal is not to claim causal identification, but to determine which classes of variables carry the strongest predictive signal in the observed data.
+
+\section{Methods}
+
+The analysis is divided into two parts: continuous popularity modeling and hit-song classification. An 80/20 train-test split was performed prior to feature engineering. This ordering matters because the exposure variables were constructed using only the training set, which protects against information leakage and makes the test-set evaluation more credible.
+
+\subsection{Objective 1: Predicting Continuous Popularity}
+
+The first objective is to predict Spotify popularity as 
+a continuous outcome. Several regression-based approaches are used in order to compare performance under different assumptions.
+
+Linear regression provides a straightforward baseline model. It estimates an additive linear relationship between predictors and popularity in the form:
+\begin{equation}
+\label{eq:linear}
+Popularity_i = \beta_0 + \beta_1 Exposure_i + \beta_2 Audio_i + \epsilon_i
+\end{equation}
+where $Exposure_i$ includes artist average popularity and track count, and $Audio_i$ includes Spotify audio features such as danceability, energy, and valence.
+
+As shown in Equation \ref{eq:linear}, the model assumes an additive linear relationship between exposure, audio features, and popularity. Ridge regression and LASSO regression extend the linear framework by introducing regularization. Ridge regression is included to stabilize coefficient estimates when predictors are correlated, while LASSO is included because it can shrink weak predictors toward zero and therefore highlight a more parsimonious set of useful variables. These models help assess whether the relative performance of exposure and audio variables changes once regularization is imposed.
+
+Because popularity is bounded between 0 and 100 and the observed distribution is highly skewed with clustering near the lower bound, a Tobit model is also considered. The Tobit framework is useful when the outcome is censored or limited, as described by:
+\begin{equation}
+\label{eq:tobit}
+y_i^* = x_i \beta + \epsilon_i, \quad \epsilon_i \sim N(0, \sigma^2)
+\end{equation}
+
+Equation \ref{eq:tobit} defines the Tobit model used to account for the bounded nature of the outcome. To capture nonlinear relationships and higher-order interactions that may not be captured by linear models, I utilize Random Forest and Gradient Boosting (XGBoost) algorithms. These ensemble methods are specifically chosen for their ability to model high-dimensional feature spaces and identify variable importance without assuming a linear functional form. This is especially relevant in a setting where popularity may emerge through threshold effects, such as a track requiring a specific danceability score only if it is already within a specific tempo range.
+
+\subsection{Objective 2: Classifying Hit Songs}
+
+The second objective is to classify whether a track qualifies as a hit. A song is defined as a hit if its popularity is at or above the 90th percentile of the popularity distribution. This definition results in a highly imbalanced outcome, as only a small proportion of tracks meet the hit threshold. This threshold-based definition reflects earlier feedback that the hit indicator should be based on a percentile rather than an arbitrary fixed cutoff.
+
+Logistic regression serves as the baseline classifier. To capture nonlinear patterns in classification, random forest and gradient boosting models are also fit. These ensemble methods are useful when the relationship between predictors and the probability of hit status is complex and not well represented by a single linear decision boundary.
+
+\subsection{Model Comparison Strategy}
+
+For the continuous models, predictor sets are compared across three conditions:
+\begin{enumerate}
+\item audio features only,
+\item exposure variables only,
+\item a combined specification including both.
+\end{enumerate}
+
+This comparison is central to the report because it isolates the relative predictive value of musical characteristics versus structural visibility. Regularized and nonlinear models are then used to see whether the same ordering persists under different modeling assumptions.
+
+\subsection{Evaluation Metrics}
+
+For continuous prediction, model performance is evaluated using root mean squared error (RMSE), mean absolute error (MAE), and $R^2$. RMSE emphasizes larger prediction errors, MAE gives a more direct average error scale, and $R^2$ summarizes the share of variation explained by the model.
+
+For hit-song classification, performance is evaluated using area under the ROC curve (AUC), accuracy, sensitivity, and specificity. AUC is especially useful because it summarizes ranking performance across thresholds. Sensitivity is important in this setting because a classifier that never identifies hit songs may still appear accurate when the positive class is rare.
+
+\subsection{Implementation Details}
+
+All models were implemented in R using standard libraries. For regularized regression, ridge and LASSO models were fit using k-fold cross-validation via the glmnet framework, with the regularization parameter selected using the value of $\lambda$ that minimized cross-validated prediction error.
+
+Random forest models were implemented using 300 trees with default splitting rules, and variable importance was computed using impurity-based measures. No additional hyperparameter tuning was performed, as the goal was to provide a consistent comparison across model classes rather than to fully optimize each model individually.
+
+Gradient boosting models were implemented using a fixed set of hyperparameters, including the number of trees, interaction depth, and learning rate, chosen to balance model flexibility and computational feasibility.
+
+For classification, class imbalance was addressed using a weighted logistic regression model. Observation weights were defined as the inverse of class frequencies, giving greater emphasis to the minority class (hit songs). This allows the model to better identify rare high-popularity tracks without being dominated by the majority class.
+
+All models were evaluated using the same train-test split to ensure consistent and comparable out-of-sample performance across specifications.
+
+A fixed random seed was used for the train-test split to ensure reproducibility of results. Hyperparameters for ensemble models were intentionally not fully optimized, as the goal of the analysis was to provide a consistent comparison across model classes rather than to maximize predictive performance for any single model.
+
+\section{Results}
+
+\subsection{Continuous Popularity Models}
+
+Table \ref{tab:regresults} compares model performance across the three predictor sets: audio-only, exposure-only, and combined models. The differences between audio-only and exposure-based models are substantial.
+
+\begin{table}[H]
+\centering
+\caption{Regression model comparison}
+\label{tab:regresults}
+\begin{tabular}{lccc}
+\toprule
+Model & RMSE & MAE & $R^2$ \\
+\midrule
+Audio & 22.1 & 18.3 & 0.017 \\
+Exposure & 14.7 & 9.44 & 0.562 \\
+Combined & 14.7 & 9.46 & 0.564 \\
+Ridge & 14.7 & 9.83 & 0.561 \\
+LASSO & 14.7 & 9.46 & 0.564 \\
+Random Forest & 12.9 & 8.06 & 0.663 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The audio-only model explains almost none of the variation in popularity, with an $R^2$ of 0.017. In substantive terms, this means that common Spotify audio descriptors by themselves provide extremely limited predictive information about which songs become popular. Although such variables may still capture meaningful differences in musical style, they do not appear to explain platform success very well on their own.
+
+By contrast, the exposure-only model performs dramatically better, with an $R^2$ of 0.562 and much lower error values. This indicates that variables related to artist visibility and catalog presence contain far more predictive signal than audio features. The combined model performs only marginally better than the exposure-only model, with $R^2$ increasing from 0.562 to 0.564. That tiny improvement suggests that once exposure is known, audio features contribute very little additional explanatory power.
+
+The regularized linear models tell a similar story. Ridge and LASSO produce nearly identical performance to the main linear specifications, indicating that the central findings are not being driven by instability in the coefficient estimates or by severe multicollinearity. Instead, the dominance of exposure variables appears robust across linear model variants.
+
+The random forest model achieves the strongest overall performance, with an RMSE of 12.9 and an $R^2$ of 0.663. This suggests that nonlinear relationships improve predictive accuracy, but the broader interpretation remains the same: the predictive structure is still being driven primarily by exposure-related variables rather than by audio descriptors.
+
+Figure \ref{fig:featimp} reinforces this conclusion. In the random forest feature importance output, artist average popularity stands out as the most influential predictor by a wide margin, while audio variables contribute far less.
+
+Figure \ref{fig:featimp} shows the random forest feature importance, highlighting the dominance of exposure variables.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/feature_importance.png}
+\caption{Random forest feature importance. Artist-level visibility measures dominate the importance ranking, while audio features contribute comparatively less.}
+\label{fig:featimp}
+\end{figure}
+
+This figure provides a clear visual summary of the broader regression results. The main predictive signal in the data does not come from how the song sounds. It comes from variables that reflect how visible the artist already is within the platform ecosystem.
+
+\subsection{Tobit Model}
+
+The Tobit model was included because popularity is bounded and the distribution is heavily concentrated toward the lower end of the scale. Substantively, the purpose of this model is not to replace the linear models, but to test whether the main findings change when the limited nature of the outcome is taken more seriously. This ensures that the results are not driven by inappropriate linear assumptions given the bounded and skewed nature of the outcome.
+
+The Tobit model results are consistent with the main regression findings. In particular, the coefficient on artist average popularity remains large and positive, indicating a strong association between artist visibility and higher popularity outcomes even after accounting for the bounded nature of the dependent variable. Audio features remain statistically significant in some cases, but their estimated effects are small in magnitude relative to exposure variables.
+
+These results reinforce the conclusion that the dominance of exposure-related variables is not an artifact of linear model assumptions. Instead, the same pattern holds when using a model specifically designed for bounded outcomes, providing additional robustness to the main findings. Full coefficient estimates are consistent in sign and relative magnitude with the linear model results, with exposure variables remaining the dominant predictors.
+
+\subsection{Hit Classification Models}
+
+Table \ref{tab:classresults} shows model performance for the hit-song classification task.
+
+\begin{table}[H]
+\centering
+\caption{Classification model performance}
+\label{tab:classresults}
+\begin{tabular}{lcccc}
+\toprule
+Model & AUC & Accuracy & Sensitivity & Specificity \\
+\midrule
+Audio & 0.654 & 0.883 & 0.000 & 1.000 \\
+Exposure & 0.797 & 0.906 & 0.252 & 0.993 \\
+Combined & 0.816 & 0.908 & 0.287 & 0.990 \\
+Weighted Logistic & 0.817 & 0.746 & 0.720 & 0.749 \\
+Random Forest & 0.916 & 0.933 & 0.543 & 0.985 \\
+Boosting & 0.860 & 0.920 & 0.451 & 0.983 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The same overall pattern appears in classification. The audio-only model performs poorly, with an AUC of 0.654 and zero sensitivity. This means that the model effectively fails to identify hit songs at all, even though its accuracy looks high. That high accuracy is misleading because it is driven by the rarity of the positive class rather than by meaningful predictive success.
+
+Exposure-based models perform substantially better. The exposure-only classifier raises AUC to 0.797, while the combined model reaches 0.816. Again, the contribution of audio features beyond exposure is limited. The class-weighted logistic model has the best sensitivity among the logistic-type approaches, which shows the value of explicitly addressing class imbalance. In practical terms, this model is more willing to identify potential hits, even though that comes with lower specificity.
+
+The random forest classifier performs best overall, achieving an AUC of 0.916. This is a strong result and suggests that nonlinear decision boundaries help separate hit songs from non-hits more effectively than linear classifiers alone. Gradient boosting also performs well, though not as strongly as random forest.
+
+Figure \ref{fig:roc} compares ROC curves across models, illustrating differences in classification performance.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/roc_curve.png}
+\caption{ROC curves comparing classification models. Exposure-based and combined models clearly outperform the audio-only model, and ensemble methods show the strongest ranking performance overall.}
+\label{fig:roc}
+\end{figure}
+
+The ROC curves make the substantive interpretation clearer: using audio information alone is not enough to rank likely hits effectively, while models incorporating exposure-related variables achieve much better discrimination. This is consistent with the regression results and strengthens the overall conclusion of the paper.
+
+Taken together, these results show a clear and consistent pattern: exposure-related variables overwhelmingly dominate predictive performance, while audio features contribute minimal additional explanatory power once visibility is accounted for.
+
+\section{Discussion}
+
+Across all model types, exposure-related variables consistently dominate predictive performance. This is the central predictive finding of the report. Audio features alone explain very little variation in popularity and perform weakly in hit classification, while artist visibility measures dramatically improve both regression and classification results. Even when audio and exposure variables are combined, most of the predictive power appears to come from the exposure side. These results should be interpreted as predictive rather than causal, since exposure variables may capture both underlying demand and platform amplification rather than functioning as independent drivers of popularity. Accordingly, the findings reflect relationships within this dataset and should not be generalized to causal claims about musical quality or broader success across all music contexts.
+
+These findings fit closely with prior theory on recommender systems and cultural markets. Research has shown that recommendation environments can reinforce popularity bias by giving more exposure to content that is already performing well \citep{celma2010music,schedl2018current}. In that setting, popularity is not just an outcome of demand. It is part of a recursive system in which platform visibility creates additional opportunities for discovery. The results here are consistent with that logic because artist-level visibility proxies outperform track-level musical descriptors by a wide margin.
+
+The findings also align with cumulative advantage and superstar theories \citep{rosen1981superstars,salganik2006experimental}. Once an artist gains an initial advantage in recognition, their songs may become more likely to be surfaced by recommendation mechanisms, playlists, or user attention itself. Over time, this can create large differences in observed popularity that are not explained mainly by the track's musical profile. The sharp importance of artist average popularity in the feature importance results is especially consistent with that interpretation.
+
+Another important implication is methodological. It would be easy to over-interpret Spotify audio features as if they offer a direct window into why songs succeed. The present results suggest caution. Audio features may still matter for recommendation quality, listener preference, genre differentiation, and other music-related outcomes, but they do not appear to be the main drivers of large-scale popularity in this dataset. That distinction matters because predictive success on a platform is not the same thing as intrinsic musical merit.
+
+At a broader level, the paper suggests that streaming success is shaped by a mixture of listener behavior and platform structure. Spotify popularity should therefore be interpreted as a socially and technologically mediated outcome rather than a pure measure of song quality. This is especially relevant in industries where rankings and recommendation systems can magnify early differences into large disparities in exposure.
+
+These findings also have practical implications for artists and platform designers. For artists, success may depend as much on visibility and exposure as on musical characteristics, highlighting the importance of promotion, playlist placement, and existing audience reach. For platforms, the results suggest that recommendation systems may reinforce existing inequalities in attention, raising important questions about fairness and discoverability in digital music ecosystems.
+
+From a data ethics perspective, these findings highlight the potential for algorithmic bias and feedback loops within streaming platforms. Because exposure-related variables strongly predict popularity, recommendation systems may reinforce existing visibility inequalities by disproportionately promoting already popular artists. This raises concerns about fairness, discoverability, and diversity in music ecosystems. Emerging or less visible artists may face structural disadvantages that are not related to musical quality. As a result, platform-driven popularity should be interpreted cautiously, as it may reflect system dynamics rather than purely listener preference.
+
+\subsection{Limitations}
+
+This study has several limitations. First, the data do not include important external drivers of popularity such as playlist placement, label support, advertising, social media virality, or release timing. These variables likely influence popularity substantially and could further clarify the relationship between platform exposure and track success.
+
+Second, the analysis is predictive rather than causal. The results show that exposure-related variables are strong predictors of popularity, but they do not prove that exposure causes popularity in a strict causal sense. It is possible that unobserved factors influence both artist visibility and future track performance.
+
+Third, artist average popularity is a useful proxy for artist visibility within the dataset, but it is still an imperfect measure. It does not directly observe recommendation placement or platform promotion. In addition, because the dataset does not include release timing information, the exposure variables cannot fully distinguish prior visibility from contemporaneous popularity. Even so, its strong predictive performance suggests that visibility-related factors are capturing an important part of the process.
+
+\subsection{Future Work}
+
+Future research could improve this analysis by incorporating richer platform and marketing variables, especially playlist placement, social media metrics, or release-context information. It would also be useful to examine whether the same conclusions hold across genres, release periods, or artist career stages.
+
+A stronger causal design would be another important extension. For example, quasi-experimental variation in playlist exposure or recommendation placement could help distinguish whether visibility itself increases popularity or simply tracks underlying demand. Finally, additional work could examine how recommendation systems contribute to long-run inequality in music discovery and whether platform design choices intensify or reduce concentration in attention.
+
+\section{Conclusion}
+
+This report set out to compare musical characteristics with structural exposure variables as predictors of Spotify popularity. Across both continuous prediction and hit-song classification, the results consistently show that exposure-related variables carry far more predictive power than audio features alone. Audio-only models explain very little variation, while exposure-based models perform substantially better, and nonlinear ensemble methods improve performance further without changing the core conclusion.
+
+Taken together, these findings suggest that Spotify popularity is more strongly associated with visibility, prior exposure, and platform dynamics than with intrinsic musical characteristics. In other words, success on a streaming platform is not simply about what a song sounds like. It is also about how the platform environment distributes attention. More broadly, these findings highlight how digital platform environments shape outcomes in ways that extend beyond the intrinsic qualities of the content itself.
+
+\section*{Supplemental Materials}
+
+All supplemental materials for this project are available in the GitHub repository:
+
+\url{https://github.com/uconn-stat/first-draft-of-project-report-abbywhite9}
+
+The repository includes the following files:
+\begin{itemize}
+    \item \texttt{code/final\_code.qmd}: main Quarto file containing the full analysis
+    \item \texttt{code/final\_code.html}: rendered output of the analysis
+    \item \texttt{data/spotify\_tracks\_dataset.csv}: dataset used in the analysis
+    \item \texttt{README.md}: instructions for reproducing the analysis
+\end{itemize}
+
+To reproduce the results, place the data set in 
+the \texttt{data/} folder and run the \texttt{code/final\_code.qmd} file in Quarto.
+
+\appendix
+
+\section{Appendix A: Main Figures Included in the Paper}
+
+The final paper includes the following three figures:
+
+\begin{enumerate}
+\item Distribution of Spotify popularity
+\item Random forest feature importance
+\item ROC curves for classification models
+\end{enumerate}
+
+These figures are referenced in the main text as Figure \ref{fig:popdist}, Figure \ref{fig:featimp}, and Figure \ref{fig:roc}, respectively.
+
+\section{Appendix B: Variable Summary}
+
+Table \ref{tab:variables} provides a concise summary of the main variable groups and technical specifications used in the analysis.
+
+\begin{longtable}{p{0.23\textwidth} p{0.25\textwidth} p{0.42\textwidth}}
+\caption{Summary of key variables used in the analysis}
+\label{tab:variables} \\
+\toprule
+Variable & Type & Purpose in Analysis \\
+\midrule
+\endfirsthead
+
+\toprule
+Variable & Type & Purpose in Analysis \\
+\midrule
+\endhead
+
+Popularity & Numeric (0--100) & Continuous Spotify popularity score; primary target variable. \\
+Hit Indicator & Binary & Indicator for classifying tracks at/above 90th percentile. \\
+Danceability & Audio (0--1) & Describes track suitability for dancing; audio feature. \\
+Energy & Audio (0--1) & Measure of intensity and activity; audio feature. \\
+Valence & Audio (0--1) & Measure of musical positiveness; audio feature. \\
+Tempo & Audio (BPM) & The overall estimated tempo of a track. \\
+Artist Mean Pop & Exposure (0--100) & Proxy for prior artist visibility; structural feature. \\
+Track Count & Exposure (Int) & Total artist tracks in training set; structural feature. \\
+Explicit & Categorical & Boolean indicating presence of explicit content. \\
+\bottomrule
+\end{longtable}
+
+\section{Appendix C: Notes on Feature Engineering}
+
+Exposure-related variables were generated after the train-test split using the training data only. This design was used to address earlier concerns about leakage and circularity. Artist average popularity was intended to summarize artist visibility within the dataset while avoiding test-set leakage. This ensures that models reflect true out-of-sample predictive performance.
+
+\bibliographystyle{apalike}
+\bibliography{refs}
+
+\end{document}

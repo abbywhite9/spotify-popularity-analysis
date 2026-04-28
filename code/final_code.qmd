@@ -1,0 +1,843 @@
+---
+title: "Final Project: Structural vs Musical Drivers of Spotify Popularity"
+author: "Abigail White"
+format: html
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Objective
+
+This project evaluates whether Spotify popularity is better explained by musical characteristics or structural exposure-related factors using the full Spotify dataset. The analysis compares traditional regression methods, regularized regression, tree-based models, a Tobit model for bounded popularity, and classification models for identifying hit songs.
+
+# Setup
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(mice)
+library(AER)
+library(caret)
+library(glmnet)
+library(ranger)
+library(gbm)
+library(pROC)
+library(corrplot)
+library(forcats)
+library(tibble)
+library(purrr)
+
+set.seed(4915)
+
+rmse_vec <- function(actual, pred) {
+  sqrt(mean((actual - pred)^2))
+}
+
+mae_vec <- function(actual, pred) {
+  mean(abs(actual - pred))
+}
+
+r2_vec <- function(actual, pred) {
+  1 - sum((actual - pred)^2) / sum((actual - mean(actual))^2)
+}
+
+classification_metrics <- function(actual, prob, threshold = 0.5) {
+  pred_class <- ifelse(prob >= threshold, 1, 0)
+  tibble(
+    AUC = as.numeric(auc(roc(actual, prob, quiet = TRUE))),
+    Accuracy = mean(pred_class == actual),
+    Sensitivity = ifelse(sum(actual == 1) == 0, NA_real_, mean(pred_class[actual == 1] == 1)),
+    Specificity = ifelse(sum(actual == 0) == 0, NA_real_, mean(pred_class[actual == 0] == 0))
+  )
+}
+
+impute_numeric_if_needed <- function(data, numeric_vars, seed = 4915) {
+  miss_n <- sum(is.na(data[, numeric_vars]))
+  if (miss_n == 0) {
+    return(data)
+  }
+  imp <- mice(
+    data[, numeric_vars],
+    m = 1,
+    method = "pmm",
+    maxit = 5,
+    seed = seed,
+    printFlag = FALSE
+  )
+  completed <- complete(imp)
+  data[, numeric_vars] <- completed
+  data
+}
+```
+
+# Data Loading
+
+```{r}
+DATA_PATH <- "../data/spotify_tracks_dataset.csv"
+
+df <- read.csv(DATA_PATH, stringsAsFactors = FALSE)
+
+df <- df %>%
+  mutate(
+    popularity = as.numeric(popularity),
+    explicit = factor(explicit),
+    track_genre = factor(track_genre)
+  ) %>%
+  drop_na(popularity)
+
+str(df)
+summary(df$popularity)
+nrow(df)
+ncol(df)
+```
+
+The dataset contains 114,000 songs and a mix of musical, metadata, and identifier variables. Popularity is bounded between 0 and 100 and centered in the 30s, which suggests many songs have modest popularity while fewer reach the upper end of the scale.
+
+# Initial Exploration
+
+```{r}
+ggplot(df, aes(x = popularity)) +
+  geom_histogram(bins = 50) +
+  labs(
+    title = "Distribution of Spotify Popularity",
+    x = "Popularity",
+    y = "Count"
+  )
+
+df %>%
+  count(track_genre, sort = TRUE) %>%
+  slice_head(n = 10)
+```
+
+Popularity is highly concentrated at lower values and clearly bounded, which supports using a Tobit-type model rather than relying only on ordinary linear regression.
+
+The dataset spans many genres, so genre is retained as useful metadata rather than being dropped.
+
+# Feature Sets
+
+```{r}
+audio_vars <- c(
+  "duration_ms", "danceability", "energy", "key", "loudness", "mode",
+  "speechiness", "acousticness", "instrumentalness", "liveness",
+  "valence", "tempo", "time_signature"
+)
+
+meta_vars <- c("explicit", "track_genre")
+artist_id_var <- "artists"
+outcome_var <- "popularity"
+```
+
+# Correlation Analysis for Audio Features
+
+```{r}
+audio_cor <- df %>%
+  select(all_of(audio_vars)) %>%
+  cor(use = "complete.obs")
+
+corrplot(audio_cor, method = "color", tl.cex = 0.7)
+```
+
+Several audio variables are moderately related, but there is no evidence of severe multicollinearity that would make the models unusable.
+
+# Train/Test Split
+
+```{r}
+set.seed(4915)
+train_index <- createDataPartition(df$popularity, p = 0.80, list = FALSE)
+
+train_raw <- df[train_index, ]
+test_raw  <- df[-train_index, ]
+```
+
+The train/test split is created before constructing exposure proxies so that artist-level exposure measures are based only on the training data. All exposure variables are constructed using training data only and then merged into the test set, ensuring that no information leakage occurs.
+
+# Exposure Feature Construction
+
+```{r}
+global_train_popularity <- mean(train_raw$popularity, na.rm = TRUE)
+
+artist_train_summary <- train_raw %>%
+  group_by(artists) %>%
+  summarise(
+    artist_train_mean_popularity = mean(popularity, na.rm = TRUE),
+    artist_train_track_count = n(),
+    artist_train_total_popularity = sum(popularity, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+train_raw <- train_raw %>%
+  left_join(artist_train_summary, by = "artists") %>%
+  mutate(
+    artist_avg_popularity = ifelse(
+      artist_train_track_count > 1,
+      (artist_train_total_popularity - popularity) / (artist_train_track_count - 1),
+      global_train_popularity
+    ),
+    artist_track_count = pmax(artist_train_track_count - 1, 0)
+  ) %>%
+  select(-artist_train_mean_popularity, -artist_train_track_count, -artist_train_total_popularity)
+
+test_raw <- test_raw %>%
+  left_join(
+    artist_train_summary %>%
+      select(artists, artist_train_mean_popularity, artist_train_track_count),
+    by = "artists"
+  ) %>%
+  mutate(
+    artist_avg_popularity = ifelse(
+      is.na(artist_train_mean_popularity),
+      global_train_popularity,
+      artist_train_mean_popularity
+    ),
+    artist_track_count = ifelse(
+      is.na(artist_train_track_count),
+      0,
+      artist_train_track_count
+    )
+  ) %>%
+  select(-artist_train_mean_popularity, -artist_train_track_count)
+```
+
+These artist-level variables serve as exposure proxies. Average prior artist popularity captures baseline visibility, while artist track count reflects catalog depth and potential platform familiarity.
+
+# Missingness Check and Model-Based Imputation
+
+```{r}
+model_numeric_vars <- c(audio_vars, "artist_avg_popularity", "artist_track_count", "popularity")
+
+colSums(is.na(train_raw[, c(model_numeric_vars, meta_vars)]))
+colSums(is.na(test_raw[, c(model_numeric_vars, meta_vars)]))
+
+if (any(is.na(train_raw[, model_numeric_vars]))) {
+  train_raw <- impute_numeric_if_needed(train_raw, model_numeric_vars, seed = 4915)
+}
+
+if (any(is.na(test_raw[, model_numeric_vars]))) {
+  test_raw <- impute_numeric_if_needed(test_raw, model_numeric_vars, seed = 4915)
+}
+```
+
+The code uses a model-based imputation pipeline rather than median imputation. In this dataset there is effectively no missingness after preprocessing, so the imputation step does not materially change the data but keeps the workflow aligned with the updated modeling plan.
+
+# Hit Definition Using Percentiles
+
+```{r}
+p90_train <- quantile(train_raw$popularity, 0.90, na.rm = TRUE)
+p95_train <- quantile(train_raw$popularity, 0.95, na.rm = TRUE)
+
+train_raw <- train_raw %>%
+  mutate(
+    hit_90 = ifelse(popularity >= p90_train, 1, 0),
+    hit_95 = ifelse(popularity >= p95_train, 1, 0)
+  )
+
+test_raw <- test_raw %>%
+  mutate(
+    hit_90 = ifelse(popularity >= p90_train, 1, 0),
+    hit_95 = ifelse(popularity >= p95_train, 1, 0)
+  )
+
+p90_train
+p95_train
+table(train_raw$hit_90)
+table(train_raw$hit_95)
+```
+
+Using the 90th percentile defines hits relative to the observed popularity distribution rather than using a fixed cutoff. The 95th percentile is retained as a sensitivity check for a more selective hit definition. Only a small proportion of songs are classified as hits under this definition, confirming that the classification problem is highly imbalanced.
+
+# Modeling Datasets
+
+```{r}
+train_model <- train_raw %>%
+  mutate(
+    explicit = factor(explicit),
+    track_genre = factor(track_genre)
+  ) %>%
+  select(
+    popularity, hit_90, hit_95, all_of(audio_vars), explicit, track_genre,
+    artist_avg_popularity, artist_track_count
+  )
+
+test_model <- test_raw %>%
+  mutate(
+    explicit = factor(explicit, levels = levels(train_model$explicit)),
+    track_genre = factor(track_genre, levels = levels(train_model$track_genre)),
+    track_genre = fct_explicit_na(track_genre, na_level = "genre_other")
+  )
+
+train_model$track_genre <- fct_lump_n(train_model$track_genre, n = 15)
+test_model$track_genre  <- fct_lump_n(test_model$track_genre,  n = 15)
+
+test_model$track_genre <- factor(
+  test_model$track_genre,
+  levels = levels(train_model$track_genre)
+)
+
+train_model$track_genre <- relevel(train_model$track_genre, ref = "Other")
+
+test_model <- test_model %>%
+  mutate(
+    track_genre = factor(track_genre, levels = levels(train_model$track_genre)),
+    explicit = factor(explicit, levels = levels(train_model$explicit))
+  ) %>%
+  drop_na()
+
+for (col in c("track_genre", "explicit")) {
+  test_model[[col]] <- factor(test_model[[col]], levels = levels(train_model[[col]]))
+}
+
+test_model <- test_model[, names(train_model)]
+
+stopifnot(all(names(test_model) == names(train_model)))
+
+test_model$track_genre <- factor(test_model$track_genre, levels = levels(train_model$track_genre))
+
+train_model <- train_model %>%
+  mutate(track_genre = factor(track_genre, levels = levels(train_model$track_genre)))
+
+test_model <- test_model %>%
+  select(
+    popularity, hit_90, hit_95, all_of(audio_vars), explicit, track_genre,
+    artist_avg_popularity, artist_track_count
+  )
+
+exposure_vars <- c("artist_avg_popularity", "artist_track_count")
+combined_vars <- c(audio_vars, exposure_vars, meta_vars)
+```
+
+# Baseline Comparisons: Audio vs Exposure vs Combined
+
+## Multiple Linear Regression Comparison
+
+```{r}
+reg_formula_audio <- as.formula(
+  paste("popularity ~", paste(audio_vars, collapse = " + "))
+)
+
+reg_formula_exposure <- as.formula(
+  paste("popularity ~", paste(c(exposure_vars, meta_vars), collapse = " + "))
+)
+
+reg_formula_combined <- as.formula(
+  paste("popularity ~", paste(combined_vars, collapse = " + "))
+)
+
+clf_formula_audio <- as.formula(
+  paste("hit_90 ~", paste(audio_vars, collapse = " + "))
+)
+
+clf_formula_exposure <- as.formula(
+  paste("hit_90 ~", paste(c(exposure_vars, meta_vars), collapse = " + "))
+)
+
+clf_formula_combined <- as.formula(
+  paste("hit_90 ~", paste(combined_vars, collapse = " + "))
+)
+
+table(test_model$explicit)
+table(test_model$track_genre)
+
+stopifnot(sum(is.na(test_model)) == 0)
+stopifnot(sum(is.na(train_model)) == 0)
+
+lm_audio <- lm(reg_formula_audio, data = train_model)
+lm_exposure <- lm(reg_formula_exposure, data = train_model)
+lm_combined <- lm(reg_formula_combined, data = train_model)
+
+pred_lm_audio    <- predict(lm_audio, newdata = test_model)
+pred_lm_exposure <- predict(lm_exposure, newdata = test_model)
+pred_lm_combined <- predict(lm_combined, newdata = test_model)
+
+lm_results <- tibble(
+  Model = c(
+    "Linear Regression - Audio",
+    "Linear Regression - Exposure",
+    "Linear Regression - Combined"
+  ),
+  RMSE = c(
+    rmse_vec(test_model$popularity, pred_lm_audio),
+    rmse_vec(test_model$popularity, pred_lm_exposure),
+    rmse_vec(test_model$popularity, pred_lm_combined)
+  ),
+  MAE = c(
+    mae_vec(test_model$popularity, pred_lm_audio),
+    mae_vec(test_model$popularity, pred_lm_exposure),
+    mae_vec(test_model$popularity, pred_lm_combined)
+  ),
+  R2 = c(
+    r2_vec(test_model$popularity, pred_lm_audio),
+    r2_vec(test_model$popularity, pred_lm_exposure),
+    r2_vec(test_model$popularity, pred_lm_combined)
+  )
+)
+
+lm_results
+summary(lm_combined)
+```
+
+This comparison directly addresses the core project question. If exposure-only and combined models outperform audio-only models, that supports the argument that popularity is primarily associated with artist visibility and exposure-related factors rather than audio characteristics alone.
+
+The combined linear regression model explains substantially more variation in Spotify popularity than the audio-only model. The exposure-only and combined models perform nearly identically, indicating that exposure-related variables are strongly associated with most of the predictive power.
+
+This suggests that artist visibility and prior success are far more important predictors of popularity than musical features alone.
+
+In the combined linear model, statistically significant coefficients show which variables remain associated with popularity after controlling for both musical and exposure-related information.
+
+In the combined model, artist average popularity is by far the strongest predictor, with a large positive and highly significant association. This indicates that songs by already popular artists tend to be associated with higher popularity scores.
+
+Artist track count has a small but significant negative association, suggesting that having a larger catalog may dilute attention across songs.
+
+Several audio features are statistically significant, but their association sizes are small relative to exposure variables.
+
+## Linear Regression Diagnostics
+
+```{r}
+par(mfrow = c(2, 2))
+plot(lm_combined)
+par(mfrow = c(1, 1))
+```
+
+The diagnostic plots help assess normality, constant variance, and influential observations. Because popularity is bounded and skewed, departures from standard linear-model assumptions are expected.
+
+# Regularized Regression
+
+## Ridge Regression
+
+```{r}
+drop_bad_factors <- function(df) {
+  df[, sapply(df, function(x) {
+    if (is.factor(x)) nlevels(x) > 1 else TRUE
+  })]
+}
+
+train_model <- train_model %>%
+  mutate(
+    track_genre = droplevels(track_genre),
+    explicit = droplevels(explicit)
+  )
+
+test_model <- test_model %>%
+  mutate(
+    track_genre = factor(track_genre, levels = levels(train_model$track_genre)),
+    explicit = factor(explicit, levels = levels(train_model$explicit))
+  )
+
+train_model <- drop_bad_factors(train_model)
+test_model <- test_model[, names(train_model)]
+
+x_train_reg <- model.matrix(reg_formula_combined, data = train_model)[, -1]
+x_test_reg  <- model.matrix(reg_formula_combined, data = test_model)[, -1]
+y_train_reg <- train_model$popularity
+y_test_reg  <- test_model$popularity
+
+valid_rows <- complete.cases(x_test_reg)
+x_test_reg <- x_test_reg[valid_rows, ]
+y_test_reg <- y_test_reg[valid_rows]
+
+set.seed(4915)
+cv_ridge <- cv.glmnet(x_train_reg, y_train_reg, alpha = 0, family = "gaussian")
+ridge_pred <- predict(cv_ridge, s = "lambda.min", newx = x_test_reg)
+
+ridge_results <- tibble(
+  Model = "Ridge Regression - Combined",
+  RMSE = rmse_vec(y_test_reg, as.numeric(ridge_pred)),
+  MAE = mae_vec(y_test_reg, as.numeric(ridge_pred)),
+  R2 = r2_vec(y_test_reg, as.numeric(ridge_pred))
+)
+
+ridge_results
+```
+
+Ridge regression keeps all predictors in the model while shrinking their magnitudes, which is useful when predictors are moderately correlated.
+
+Ridge regression produces similar predictive performance to the standard linear model, indicating that regularization does not substantially improve model fit. This suggests that multicollinearity is not a major issue and that the main limitation lies in the underlying predictors rather than model instability.
+
+## LASSO Regression
+
+```{r}
+set.seed(4915)
+cv_lasso <- cv.glmnet(x_train_reg, y_train_reg, alpha = 1, family = "gaussian")
+lasso_pred <- predict(cv_lasso, s = "lambda.min", newx = x_test_reg)
+
+lasso_results <- tibble(
+  Model = "LASSO Regression - Combined",
+  RMSE = rmse_vec(y_test_reg, as.numeric(lasso_pred)),
+  MAE = mae_vec(y_test_reg, as.numeric(lasso_pred)),
+  R2 = r2_vec(y_test_reg, as.numeric(lasso_pred))
+)
+
+lasso_results
+coef(cv_lasso, s = "lambda.min")
+```
+
+LASSO provides a more selective model by shrinking some coefficients to zero, which helps highlight the most important predictors.
+
+LASSO regression yields similar performance to both linear and ridge models, while shrinking some coefficients toward zero. This highlights that only a subset of predictors meaningfully contributes to prediction, with exposure-related variables remaining among the most important.
+
+The nonzero coefficients from LASSO show which predictors remain most useful after penalization.
+
+# Random Forest Regression
+
+```{r}
+set.seed(4915)
+rf_reg <- ranger(
+  reg_formula_combined,
+  data = train_model,
+  num.trees = 300,
+  importance = "impurity",
+  seed = 4915
+)
+
+rf_reg_pred <- predict(rf_reg, data = test_model)$predictions
+
+rf_reg_results <- tibble(
+  Model = "Random Forest Regression - Combined",
+  RMSE = rmse_vec(test_model$popularity, rf_reg_pred),
+  MAE = mae_vec(test_model$popularity, rf_reg_pred),
+  R2 = r2_vec(test_model$popularity, rf_reg_pred)
+)
+
+rf_reg_results
+sort(rf_reg$variable.importance, decreasing = TRUE)[1:15]
+```
+
+Random forest regression allows nonlinear relationships and interactions among predictors, making it a strong machine-learning comparison to the linear and regularized models.
+
+The random forest model achieves the best predictive performance, indicating that nonlinear relationships and interactions improve prediction accuracy.
+
+Variable importance results show that artist-level exposure variables are the most influential predictors, further reinforcing that popularity is more strongly associated with visibility than with musical characteristics.
+
+```{r}
+imp <- sort(rf_reg$variable.importance, decreasing = TRUE)[1:10]
+
+par(mar = c(10, 4, 4, 2))
+
+barplot(
+  imp,
+  las = 2,
+  main = "Feature Importance (Random Forest)",
+  cex.names = 0.8
+)
+
+par(mar = c(5, 4, 4, 2)) 
+```
+
+The variable-importance output highlights which predictors contribute most to continuous popularity prediction.
+
+# Tobit Model
+
+```{r}
+tobit_formula <- as.formula(
+  paste("popularity ~", paste(c(audio_vars, exposure_vars, "explicit"), collapse = " + "))
+)
+
+tobit_model <- tobit(
+  tobit_formula,
+  left = 0,
+  right = 100,
+  data = train_model
+)
+
+summary(tobit_model)
+```
+
+The Tobit model is used because Spotify popularity is bounded between 0 and 100 and shows clustering at lower values. Standard linear regression assumes an unbounded outcome and can produce predictions outside the valid range, making it less appropriate for this setting. The Tobit model accounts for censoring at both the lower and upper bounds, making it a better fit for this type of data.
+
+Track genre was excluded from the Tobit specification to avoid instability caused by high-dimensional categorical encoding. This allows the model to focus on continuous predictors and key exposure variables while maintaining interpretability.
+
+The Tobit model is especially appropriate here because popularity is bounded between 0 and 100 and has a large concentration of songs near the lower end of the scale. This directly addresses the main methodological improvement requested in the feedback.
+
+The Tobit model accounts for censoring at both the lower and upper bounds of popularity. Results are consistent with the linear model, with artist average popularity remaining the dominant predictor. This confirms that exposure-related variables strongly influence popularity even after accounting for boundedness and skewness in the outcome. Audio features remain statistically significant in some cases, but their associations are smaller in magnitude.
+
+The model converged successfully with no evidence of aliased coefficients, indicating that all predictors were estimable after preprocessing.
+
+# Classification: Audio vs Exposure vs Combined
+
+## Standard Logistic Regression Comparison
+
+```{r}
+logit_audio <- glm(clf_formula_audio, data = train_model, family = "binomial")
+logit_exposure <- glm(clf_formula_exposure, data = train_model, family = "binomial")
+logit_combined <- glm(clf_formula_combined, data = train_model, family = "binomial")
+
+prob_logit_audio    <- predict(logit_audio, newdata = test_model, type = "response")
+prob_logit_exposure <- predict(logit_exposure, newdata = test_model, type = "response")
+prob_logit_combined <- predict(logit_combined, newdata = test_model, type = "response")
+
+logit_results <- bind_rows(
+  classification_metrics(test_model$hit_90, prob_logit_audio) %>% mutate(Model = "Logistic - Audio"),
+  classification_metrics(test_model$hit_90, prob_logit_exposure) %>% mutate(Model = "Logistic - Exposure"),
+  classification_metrics(test_model$hit_90, prob_logit_combined) %>% mutate(Model = "Logistic - Combined")
+) %>%
+  select(Model, everything())
+
+logit_results
+summary(logit_combined)
+```
+
+This comparison shows whether exposure information improves hit prediction beyond audio features alone.
+
+The logistic regression results show that exposure variables dramatically improve hit prediction. The exposure-only and combined models achieve much higher AUC values than the audio-only model, indicating strong classification performance.
+
+This suggests that whether a song becomes a hit is strongly associated with artist visibility rather than musical characteristics.
+
+Because hit songs are relatively rare, the classification problem exhibits class imbalance. This may explain the poor sensitivity of the audio-only model.
+
+The combined logistic model estimates how each predictor changes the odds of a song being in the top 10% of popularity.
+
+In the combined logistic model, artist average popularity has a strong positive association on the probability of a song being a hit. This indicates that songs by more popular artists are significantly more likely to reach the top popularity tier.
+
+Audio features have smaller and less consistent associations, reinforcing that exposure plays the dominant role in predicting hit status.
+
+## ROC Curves for Logistic Models
+
+```{r}
+roc_audio    <- roc(test_model$hit_90, prob_logit_audio, quiet = TRUE)
+roc_exposure <- roc(test_model$hit_90, prob_logit_exposure, quiet = TRUE)
+roc_combined <- roc(test_model$hit_90, prob_logit_combined, quiet = TRUE)
+
+plot(roc_audio, col = "black", main = "ROC Curves: Audio vs Exposure vs Combined")
+plot(roc_exposure, col = "blue", add = TRUE)
+plot(roc_combined, col = "red", add = TRUE)
+
+legend(
+  "bottomright",
+  legend = c(
+    paste0("Audio AUC = ", round(auc(roc_audio), 3)),
+    paste0("Exposure AUC = ", round(auc(roc_exposure), 3)),
+    paste0("Combined AUC = ", round(auc(roc_combined), 3))
+  ),
+  col = c("black", "blue", "red"),
+  lwd = 2,
+  bty = "n"
+)
+```
+
+The ROC curves provide a visual comparison of classification performance across the three predictor sets.
+
+# Rare-Event / Imbalance-Aware Classification
+
+## Class-Weighted Logistic Regression
+
+```{r}
+class_weights <- ifelse(
+  train_model$hit_90 == 1,
+  1 / mean(train_model$hit_90),
+  1 / (1 - mean(train_model$hit_90))
+)
+
+weighted_logit <- glm(
+  clf_formula_combined,
+  data = train_model,
+  family = "binomial",
+  weights = class_weights
+)
+
+summary(weighted_logit)
+
+prob_weighted_logit <- predict(weighted_logit, newdata = test_model, type = "response")
+
+weighted_logit_results <- classification_metrics(test_model$hit_90, prob_weighted_logit) %>%
+  mutate(Model = "Class-Weighted Logistic - Combined") %>%
+  select(Model, everything())
+
+weighted_logit_results
+```
+
+The class-weighted model gives more emphasis to hit songs, which is useful when the positive class is less common than the negative class.
+
+If weighting improves AUC or sensitivity, it suggests the standard classifier was underemphasizing the rarer hit class.
+
+The class-weighted logistic model improves sensitivity to hit songs by placing greater emphasis on the minority class. This is important given that hit songs represent a relatively small proportion of the dataset.
+
+Improved performance here suggests that standard models may underemphasize rare high-popularity outcomes.
+
+## Random Forest Classifier
+
+```{r}
+train_clf_rf <- train_model %>% mutate(hit_90 = factor(hit_90, levels = c(0, 1)))
+test_clf_rf  <- test_model  %>% mutate(hit_90 = factor(hit_90, levels = c(0, 1)))
+
+set.seed(4915)
+rf_clf <- ranger(
+  clf_formula_combined,
+  data = train_clf_rf,
+  probability = TRUE,
+  num.trees = 300,
+  importance = "impurity",
+  seed = 4915
+)
+
+rf_clf_prob <- predict(rf_clf, data = test_clf_rf)$predictions[, "1"]
+
+rf_clf_results <- classification_metrics(
+  as.numeric(as.character(test_clf_rf$hit_90)),
+  rf_clf_prob
+) %>%
+  mutate(Model = "Random Forest Classifier - Combined") %>%
+  select(Model, everything())
+
+rf_clf_results
+sort(rf_clf$variable.importance, decreasing = TRUE)[1:15]
+```
+
+Random forest classification captures nonlinear relationships and interactions that logistic regression may miss.
+
+The random forest classifier captures nonlinear relationships and interactions, leading to strong classification performance. As with regression models, exposure-related variables remain among the most important predictors.
+
+The importance output indicates which variables are most useful for classifying hits in the random-forest framework.
+
+## Gradient Boosting Classifier
+
+```{r}
+boost_model <- gbm(
+  clf_formula_combined,
+  data = train_model,
+  distribution = "bernoulli",
+  n.trees = 250,
+  interaction.depth = 4,
+  shrinkage = 0.03,
+  n.minobsinnode = 30,
+  verbose = FALSE
+)
+
+summary(boost_model)
+
+boost_prob <- predict(
+  boost_model,
+  newdata = test_model,
+  n.trees = 250,
+  type = "response"
+)
+
+boost_results <- classification_metrics(test_model$hit_90, boost_prob) %>%
+  mutate(Model = "Gradient Boosting - Combined") %>%
+  select(Model, everything())
+
+boost_results
+```
+
+Boosting is another strong method for rare or imbalanced events because it iteratively focuses on difficult observations and can improve classification accuracy beyond simpler models.
+
+The boosting model is expected to be one of the strongest classifiers if nonlinear structure is important.
+
+The gradient boosting model provides strong classification performance and is particularly well-suited for capturing complex patterns in the data. Its performance suggests that nonlinear associations play an important role in predicting hit songs.
+
+```{r}
+roc_weighted <- roc(test_model$hit_90, prob_weighted_logit, quiet = TRUE)
+roc_rf       <- roc(as.numeric(as.character(test_clf_rf$hit_90)), rf_clf_prob, quiet = TRUE)
+roc_boost    <- roc(test_model$hit_90, boost_prob, quiet = TRUE)
+
+plot(roc_combined, col = "black", main = "ROC Curves: Combined Classifiers")
+plot(roc_weighted, col = "blue", add = TRUE)
+plot(roc_rf, col = "darkgreen", add = TRUE)
+plot(roc_boost, col = "red", add = TRUE)
+
+legend(
+  "bottomright",
+  legend = c(
+    paste0("Logistic = ", round(auc(roc_combined), 3)),
+    paste0("Weighted Logistic = ", round(auc(roc_weighted), 3)),
+    paste0("Random Forest = ", round(auc(roc_rf), 3)),
+    paste0("Boosting = ", round(auc(roc_boost), 3))
+  ),
+  col = c("black", "blue", "darkgreen", "red"),
+  lwd = 2,
+  bty = "n"
+)
+```
+
+This ROC comparison shows which combined classifier gives the best tradeoff between sensitivity and specificity.
+
+# Sensitivity Analysis: 95th Percentile Hit Definition
+
+```{r}
+logit_95 <- glm(
+  as.formula(paste("hit_95 ~", paste(combined_vars, collapse = " + "))),
+  data = train_model,
+  family = "binomial"
+)
+
+prob_logit_95 <- predict(logit_95, newdata = test_model, type = "response")
+
+sensitivity_95_results <- classification_metrics(test_model$hit_95, prob_logit_95) %>%
+  mutate(Model = "Logistic - Combined (95th Percentile)") %>%
+  select(Model, everything())
+
+sensitivity_95_results
+```
+
+The sensitivity analysis checks whether the overall conclusions remain similar when a more selective definition of a hit song is used.
+
+# Model Comparison Tables
+
+## Continuous Popularity Models
+
+```{r}
+regression_results <- bind_rows(
+  lm_results,
+  ridge_results,
+  lasso_results,
+  rf_reg_results
+)
+
+regression_results
+```
+
+This table compares predictive performance across all continuous-outcome models. Lower RMSE and higher R-squared indicate better performance.
+
+Across all regression models, those incorporating exposure variables consistently outperform audio-only models. This provides strong evidence that popularity is primarily associated with structural factors rather than musical characteristics.
+
+## Hit Classification Models
+
+```{r}
+classification_results <- bind_rows(
+  logit_results,
+  weighted_logit_results,
+  rf_clf_results,
+  boost_results,
+  sensitivity_95_results
+)
+
+classification_results
+```
+
+This table summarizes hit-classification performance. AUC is especially useful here because it evaluates ranking performance across thresholds rather than relying on a single cutoff.
+
+Classification results further reinforce the importance of exposure variables, with combined and exposure-only models achieving the highest AUC values. This indicates that exposure-related features are essential for accurately identifying hit songs.
+
+# Ethics and Bias Check
+
+```{r}
+explicit_audit <- test_model %>%
+  mutate(boost_prob = boost_prob) %>%
+  group_by(explicit) %>%
+  summarise(
+    Mean_Predicted_Probability = mean(boost_prob, na.rm = TRUE),
+    Actual_Hit_Rate = mean(hit_90, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  )
+
+explicit_audit
+```
+
+This simple subgroup audit checks whether predicted hit probabilities differ meaningfully across the explicit-content flag. It does not fully solve fairness concerns, but it begins to address the ethical component discussed in the proposal feedback. Additionally, using artist-level exposure variables may reinforce existing inequalities, as models trained on historical popularity can amplify a “rich-get-richer” dynamic in music platforms.
+
+# Final Notes
+
+This final pipeline includes the core elements promised in the proposal and the methodological improvements suggested in the feedback:
+
+- model-based imputation in place of median imputation
+- a Tobit model for bounded and skewed popularity
+- percentile-based hit definitions
+- rare-event-aware classification methods
+- exposure proxies based on artist-level visibility
+- comparisons of audio-only, exposure-only, and combined models
+
+The most important substantive question is whether musical features alone can explain popularity or whether exposure-related variables substantially improve prediction. The model comparison tables above directly answer that question.
+
+Across all models, exposure variables consistently dominate predictive performance, suggesting that Spotify popularity is more strongly associated with visibility and platform dynamics than with intrinsic musical characteristics. Overall, these results reinforce the central conclusion that exposure-related factors play a dominant role in shaping observed popularity outcomes.
